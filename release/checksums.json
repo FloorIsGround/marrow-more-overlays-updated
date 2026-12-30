@@ -1,0 +1,25 @@
+{
+  "layers": [
+    {
+      "kind": "code",
+      "file": "moreoverlays-0.1.0.marrow",
+      "blake3": "73e512b5175e5c5221625ae6458ec8a583a91ef3c40e6224a5282831792d10c1",
+      "size": 23023,
+      "entries": 13,
+      "sha256": "6012b917c800846c068b75db68edec07cab15e10d080d32751db12bad0116ed4"
+    },
+    {
+      "kind": "assets",
+      "file": "moreoverlays-assets-2832d91e.zip",
+      "blake3": "2832d91eed457c6642c55b4bed8566903d078942c9ca140149d62cd9fe880dd7",
+      "size": 273,
+      "entries": 1,
+      "sha256": "e9d389bc107ff6fd6111ca3cb06723665bfdbff430990e0edea9beb9b6e8ecd5"
+    }
+  ],
+  "gameplay_sha256": {
+    "crosses": "ae73665a61b2f7a1c62e49902534680599ee0719de9efba80d691fdb006a06df",
+    "courtyard": "1aaae02b05ca55da522254c3ef75bc471b30b1e5ec31c111cb1c2406fbbb8c88",
+    "grid": "06dadb1a28e74f23c4dded43dd54d39f048b615542b9fe06f35792c084e0b435"
+  }
+}

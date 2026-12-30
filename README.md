@@ -2,6 +2,26 @@
 
 An unofficial client-side port of [More Overlays Updated 1.24.4](https://www.curseforge.com/minecraft/mc-mods/more-overlays-updated/files/7951520) for Minecraft **26.4.1**. Version **0.1.0** uses Marrow **0.3.25** and Blood **0.0.26**. The package ID is `moreoverlays` and the source directory is [mod/](mod/).
 
+<!-- release-gallery -->
+![F7 marks spaces in the courtyard where daylight can raise the light level.](docs/media/crosses.png)
+
+[Download 0.1.0](https://github.com/FloorIsGround/marrow-more-overlays-updated/releases/tag/v0.1.0) · Client only · [Release checks](release/README.md)
+
+<details>
+<summary>More gameplay screenshots</summary>
+
+![The courtyard with the light overlay turned off.](docs/media/courtyard.png)
+
+The courtyard with the light overlay turned off.
+
+![The F9 grid traces two intersecting chunk walls.](docs/media/grid.png)
+
+The F9 grid traces two intersecting chunk walls.
+
+</details>
+
+<!-- /release-gallery -->
+
 ## In game
 
 | Key | What happens |
