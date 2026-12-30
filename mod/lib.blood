@@ -1,0 +1,142 @@
+namespace moreoverlays
+
+priv struct Overlay {
+    cfg: Option<Settings> = .None
+    light: bool = false
+    border: Border = .Off
+    world_epoch: u64 = 0u64
+    dim_epoch: u64 = 0u64
+    dim: i32 = 0i32
+    rx: i32 = 0i32
+    rz: i32 = 0i32
+    filename: str = ""
+    scan: Scanner
+    lines: Vec<marrow.BeamSegment> = []
+    labels: Vec<marrow.WorldTextCmd> = []
+}
+
+priv fn fresh() -> Overlay {
+    Overlay { scan: Scanner {} }
+}
+
+priv fn active(st: Overlay) -> bool { st.light || st.border != .Off }
+
+priv fn reset_modes(mut st: Overlay) {
+    st.light = false
+    st.border = .Off
+    st.filename = ""
+    st.scan = Scanner {}
+    st.lines.clear()
+    st.labels.clear()
+}
+
+priv fn sync_world(mut st: Overlay, id: marrow.WorldIdentity) {
+    if st.world_epoch != id.world_epoch || st.dim_epoch != id.dim_epoch || st.dim != id.dim {
+        reset_modes(mut st)
+        st.world_epoch = id.world_epoch
+        st.dim_epoch = id.dim_epoch
+        st.dim = id.dim
+    }
+}
+
+/// Only refresh an existing client instance. The server pass has no client lease.
+pub fn on_config_reload() needs { marrow.Core, marrow.Save } {
+    let .Ready { lease } = marrow.state_try_claim_client<Overlay>() else { return }
+    let cfg = Option.Some(read_settings())
+    if lease.value.cfg != cfg {
+        lease.value.cfg = move cfg
+        lease.value.scan = Scanner {}
+    }
+    marrow.state_release(move lease)
+}
+
+pub fn on_shutdown() needs { marrow.Core } {
+    marrow.state_drop_client<Overlay>()
+}
+
+// Read only press edges. In particular we never capture the
+// keyboard, cancel a release, synthesize a hold, or write player controls.
+pub fn on_client_tick() -> bool needs { marrow.Core, marrow.Input, marrow.Ui, marrow.WorldRead, marrow.Save } {
+    // An exclusive Init can run in a dedicated server process which has no
+    // client state domain. Load the client's preferences once on its own tick.
+    let .Some(lease) = marrow.state_claim_client<Overlay>(fresh) else { return false }
+    defer marrow.state_release(move lease)
+    if lease.value.cfg is .None { lease.value.cfg = .Some(read_settings()) }
+    let .Some(cfg) = lease.value.cfg else { return false }
+    let (light, border) = pressed(cfg)
+    if (!light && !border) || !marrow.Input.window_focused() || marrow.Ui.gui_screen_open() {
+        return false
+    }
+    let id = marrow.WorldRead.world_identity()
+    if id.world_epoch == 0u64 { return false }
+    sync_world(mut lease.value, id)
+    if light {
+        lease.value.light = !lease.value.light
+        if !lease.value.light { lease.value.scan = Scanner {} }
+        let message = if lease.value.light { "§eLight Overlay Enabled" } else { "§eLight Overlay Disabled" }
+        let _ = marrow.Ui.add_client_message(message, marrow.CLIENT_MSG_ACTIONBAR)
+    }
+    if border {
+        lease.value.border = next_border(lease.value.border)
+        let _ = marrow.Ui.add_client_message(border_status(lease.value.border), marrow.CLIENT_MSG_ACTIONBAR)
+    }
+    false
+}
+
+priv fn player_block(cam: marrow.CameraPose) -> Point needs { marrow.WorldRead } {
+    if marrow.WorldRead.player_pose(marrow.LOCAL_PLAYER_ID) is .Some((pos, _, _)) {
+        return Point { x: floor_block(pos.x), y: floor_block(pos.y), z: floor_block(pos.z) }
+    }
+    Point { x: floor_block(cam.x), y: floor_block(cam.y - 1.62), z: floor_block(cam.z) }
+}
+
+priv fn draw(mut st: Overlay) needs { marrow.Gpu, marrow.WorldRead, marrow.Data } {
+    let .Some(cfg) = st.cfg else { return }
+    let id = marrow.WorldRead.world_identity()
+    sync_world(mut st, id)
+    if !active(st) { return }
+    let cam = marrow.Gpu.camera_pose()
+    if cam.dim != st.dim { return }
+    let .Some(info) = marrow.WorldRead.world_info(cam.dim) else { return }
+    if info.height <= 0i32 || info.height > 8192i32 || info.min_y < -30000000i32 || info.min_y > 30000000i32 { return }
+    let p = player_block(cam)
+    let bottom = info.min_y
+    let top = bottom + info.height
+    st.lines.clear()
+    st.labels.clear()
+    if st.border == .Regions {
+        let rx = region_of(p.x)
+        let rz = region_of(p.z)
+        if rx != st.rx || rz != st.rz || st.filename.is_empty() {
+            st.rx = rx
+            st.rz = rz
+            st.filename = region_file(rx, rz)
+        }
+    }
+    // Vanilla dimensions fit in full. Bound the number of horizontal rows in
+    // unusually tall custom dimensions even if the player is far outside them.
+    let low = if info.height <= 512i32 { bottom } else { imax(bottom, p.y - 256i32) }
+    let high = if info.height <= 512i32 { top } else { imin(top, p.y + 256i32) }
+    borders(mut st.lines, cam, p, st.border, cfg, low, high)
+    if st.light {
+        scan_and_draw(mut st.scan, cfg, p, cam, bottom, top, mut st.lines, mut st.labels)
+    }
+    submit(st.lines.view_of(), st.labels.view_of())
+}
+
+/// No world reads or geometry work while both overlays are disabled.
+pub fn on_world_render_instanced() needs { marrow.Core, marrow.Gpu, marrow.WorldRead, marrow.Data } {
+    let .Ready { lease } = marrow.state_try_claim_client<Overlay>() else { return }
+    if active(lease.value) { draw(mut lease.value) }
+    marrow.state_release(move lease)
+}
+
+pub fn on_hud_2d() needs { marrow.Core, marrow.Ui } {
+    let .Ready { lease } = marrow.state_try_claim_client<Overlay>() else { return }
+    if lease.value.border == .Regions && !lease.value.filename.is_empty()
+        && !marrow.Ui.gui_screen_open() {
+        marrow.Ui.glyph_run("moreoverlays.region", lease.value.filename,
+                            10.0f32, 10.0f32, 0u8, 1.0f32, 0xFFFFFFFFu32, marrow.GLYPH_FLAG_SHADOW)
+    }
+    marrow.state_release(move lease)
+}

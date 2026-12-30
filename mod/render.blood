@@ -1,0 +1,133 @@
+namespace moreoverlays
+
+// Keep coordinates in doubles until we have subtracted the camera. Converting
+// world positions first loses whole block edges near the world border.
+priv fn segment(mut lines: Vec<marrow.BeamSegment>, cam: marrow.CameraPose,
+                ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64,
+                color: u32, width: f32) {
+    let packed = marrow.pack_rgba_le(rgba(color))
+    lines.push(marrow.BeamSegment {
+        rel_start: [(ax - cam.x).to_f32(), (ay - cam.y).to_f32(), (az - cam.z).to_f32()]
+        rel_end: [(bx - cam.x).to_f32(), (by - cam.y).to_f32(), (bz - cam.z).to_f32()]
+        width: width
+        glow_or_dash: 0.0f32
+        rgba_start: packed
+        rgba_end: packed
+        uv_flags: [marrow.BEAM_PIXEL_WIDTH, 0u16, 0u16, 0u16]
+    })
+}
+
+priv fn walls(mut lines: Vec<marrow.BeamSegment>, cam: marrow.CameraPose,
+              x: i32, z: i32, span: i32, step: i32, low: i32, high: i32, rgb: u32) {
+    let x0 = x.to_f64()
+    let x1 = (x + span).to_f64()
+    let z0 = z.to_f64()
+    let z1 = (z + span).to_f64()
+    let y0 = low.to_f64()
+    let y1 = high.to_f64()
+    // Walk the perimeter in one direction. Each corner appears just once.
+    let d = 0i32
+    while d < span {
+        let f = d.to_f64()
+        segment(mut lines, cam, x0 + f, y0, z0, x0 + f, y1, z0, rgb, 1.0f32)
+        segment(mut lines, cam, x1, y0, z0 + f, x1, y1, z0 + f, rgb, 1.0f32)
+        segment(mut lines, cam, x1 - f, y0, z1, x1 - f, y1, z1, rgb, 1.0f32)
+        segment(mut lines, cam, x0, y0, z1 - f, x0, y1, z1 - f, rgb, 1.0f32)
+        d += step
+    }
+    let row = low + prim.floor_mod_i32(-low, step)
+    while row <= high {
+        let y = row.to_f64()
+        segment(mut lines, cam, x0, y, z0, x1, y, z0, rgb, 1.0f32)
+        segment(mut lines, cam, x1, y, z0, x1, y, z1, rgb, 1.0f32)
+        segment(mut lines, cam, x1, y, z1, x0, y, z1, rgb, 1.0f32)
+        segment(mut lines, cam, x0, y, z1, x0, y, z0, rgb, 1.0f32)
+        row += step
+    }
+}
+
+priv fn borders(mut lines: Vec<marrow.BeamSegment>, cam: marrow.CameraPose, p: Point,
+                mode: Border, cfg: Settings, low: i32, high: i32) {
+    if mode == .Off || low >= high { return }
+    let cx = chunk(p.x) * 16i32
+    let cz = chunk(p.z) * 16i32
+    if mode == .Regions {
+        walls(mut lines, cam, region_of(p.x) * 512i32, region_of(p.z) * 512i32,
+              512i32, 16i32, low, high, cfg.grid)
+    }
+    let stop = cfg.radius + 1i32
+    let i = -cfg.radius
+    while i <= stop {
+        let j = -cfg.radius
+        while j <= stop {
+            let x = (cx + i * 16i32).to_f64()
+            let z = (cz + j * 16i32).to_f64()
+            if mode != .Grid || i < 0i32 || i > 1i32 || j < 0i32 || j > 1i32 {
+                segment(mut lines, cam, x, low.to_f64(), z, x, high.to_f64(), z, cfg.edge, 1.0f32)
+            }
+            j += 1i32
+        }
+        i += 1i32
+    }
+    if cfg.middle {
+        let x = (cx + 8i32).to_f64()
+        let z = (cz + 8i32).to_f64()
+        segment(mut lines, cam, x, low.to_f64(), z, x, high.to_f64(), z, cfg.center, 1.0f32)
+    }
+    if mode == .Grid {
+        walls(mut lines, cam, cx, cz, 16i32, 1i32, low, high, cfg.grid)
+    }
+}
+
+priv fn marker_y(m: Mark) -> f64 {
+    m.pos.y.to_f64() + if m.snow { 0.125 } else { 0.0 }
+}
+
+priv fn cross(mut lines: Vec<marrow.BeamSegment>, cam: marrow.CameraPose, m: Mark, cfg: Settings) {
+    if m.risk == .Safe || cfg.width <= 0.0f32 { return }
+    let rgb = mark_color(m.risk, cfg)
+    let width = std.f32.max(1.0f32, cfg.width * 0.25f32)
+    let x = m.pos.x.to_f64()
+    let y = marker_y(m) + 0.015
+    let z = m.pos.z.to_f64()
+    segment(mut lines, cam, x, y, z, x + 1.0, y, z + 1.0, rgb, width)
+    segment(mut lines, cam, x, y, z + 1.0, x + 1.0, y, z, rgb, width)
+}
+
+// Reuse the host's Minecraft font and a single immutable UTF-8 pool. A -90°
+// rotation about X points the front face up and the tops of the digits north.
+priv const LEVELS: str = "0123456789101112131415"
+
+priv fn number(m: Mark, cfg: Settings) -> marrow.WorldTextCmd {
+    let n = m.level.to_u32()
+    let half = 0.7071067812f32
+    marrow.WorldTextCmd {
+        pos: [m.pos.x.to_f64() + 0.545, marker_y(m) + 0.02, m.pos.z.to_f64() + 0.59]
+        quat: [-half, 0.0f32, 0.0f32, half]
+        scale: cfg.scale
+        rgba: rgba(mark_color(m.risk, cfg))
+        bg_rgba: 0u32
+        text_off: if n < 10u32 { n } else { 10u32 + (n - 10u32) * 2u32 }
+        text_len: if n < 10u32 { 1u16 } else { 2u16 }
+        block_light: 15u8
+        sky_light: 15u8
+        flags: marrow.WORLD_TEXT_ALIGN_CENTER | marrow.WORLD_TEXT_FLAG_VCENTER | marrow.WORLD_TEXT_FLAG_FULLBRIGHT
+        pad: 0u16
+    }
+}
+
+priv fn submit(lines: [marrow.BeamSegment], labels: [marrow.WorldTextCmd]) needs { marrow.Gpu } {
+    // Stay below the 64 KiB inline request limit on every call.
+    let off = 0u64
+    while off < lines.len() {
+        let end = if off + 1024u64 < lines.len() { off + 1024u64 } else { lines.len() }
+        marrow.Gpu.line_draw(lines[off..end], false)
+        off = end
+    }
+    off = 0u64
+    while off < labels.len() {
+        let end = if off + 768u64 < labels.len() { off + 768u64 } else { labels.len() }
+        let _ = marrow.Gpu.world_text_draw(labels[off..end], LEVELS)
+        off = end
+    }
+}

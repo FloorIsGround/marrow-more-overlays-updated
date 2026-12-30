@@ -1,0 +1,69 @@
+namespace moreoverlays
+
+// Compact, direct-mapped cache of block-state facts. A collision only costs a
+// new lookup, since the full state ID is checked before using an entry.
+@derive(Copy)
+priv struct FactSlot { id: u32 = 0xFFFFFFFFu32, surface: Surface = Surface {} }
+
+priv fn describe_state(state: u32, simple: bool) -> Surface needs { marrow.WorldRead } {
+    let facts = [marrow.block_facts_empty()]
+    if marrow.WorldRead.block_facts([state], mut facts) != 1u32 { return Surface {} }
+    let f = facts[0]
+    if (f.flags & marrow.BLOCK_KNOWN) == 0u32 { return Surface {} }
+    if (f.flags & marrow.BLOCK_AIR) != 0u32 { return Surface { open: true } }
+    let liquid = (f.flags & marrow.BLOCK_FLUID_ANY) != 0u32
+    let solid_top = (f.flags & marrow.BLOCK_STURDY_UP) != 0u32
+    let clear = !liquid && f.box_count == 0u32
+    let solid = solid_top && (!liquid || f.box_count != 0u32)
+    if simple && solid { return Surface { supports: true } }
+    if !solid && !clear { return Surface {} }
+
+    let buf: [u8; 256] = [0u8; 256]
+    let n = marrow.WorldRead.block_state_name(state, mut buf)
+    let name = if n > 0 && n <= 256 { std.text.from_utf8_lossy(buf[0u64..n.to_u64()]) } else { "" }
+    surface_rule(solid, clear, (f.flags & marrow.BLOCK_VISUAL_EMPTY) != 0u32, name)
+}
+
+priv fn surface(mut facts: Vec<FactSlot>, state: u32, simple: bool) -> Surface needs { marrow.WorldRead } {
+    if state == 0u32 { return Surface { open: true } }
+    if state == marrow.BLOCK_UNLOADED { return Surface {} }
+    let slot = (state & 4095u32).to_u64()
+    if facts[slot].id != state {
+        let result = describe_state(state, simple)
+        facts[slot] = FactSlot { id: state, surface: result }
+    }
+    facts[slot].surface
+}
+
+// A client cannot invoke the server spawn list. Resolve the known vanilla
+// exclusions against the current world's registry, never fixed numeric IDs.
+priv fn excluded_biomes() -> Vec<u32> needs { marrow.Data } {
+    let ids: Vec<u32> = []
+    let raw = Vec.filled<u8>(65536u64, 0u8)
+    let n = marrow.Data.registry_ids(marrow.channel_hash("minecraft:worldgen/biome"), mut raw.view_of_mut())
+    if n <= 0 || n.to_u64() > raw.len() { return ids }
+    let start = 0u64
+    let i = 0u64
+    let index = 0u32
+    while i < n.to_u64() {
+        if raw[i] == 10u8 {
+            let name = std.text.from_utf8_lossy(raw.view_of()[start..i])
+            if name == "minecraft:deep_dark" || name == "minecraft:mushroom_fields" || name == "minecraft:the_void" {
+                ids.push(index)
+            }
+            start = i + 1u64
+            index += 1u32
+        }
+        i += 1u64
+    }
+    ids
+}
+
+priv fn permitted_biome(excluded: [u32], dim: i32, pos: Point) -> bool needs { marrow.WorldRead } {
+    if excluded.len() == 0u64 { return true }
+    let id = marrow.WorldRead.biome_at(dim, pos.x, pos.y, pos.z)
+    for skip in excluded {
+        if id == skip { return false }
+    }
+    true
+}

@@ -1,0 +1,80 @@
+namespace moreoverlays
+
+// The same schema bounds native menu edits and values read from the client file.
+priv fn add_setting(mut schema: content.CfgSchema, move field: content.CfgField, label: str, help: str) {
+    field.label = label.clone()
+    field.comment = help.clone()
+    schema.add(move field)
+}
+
+priv fn add_rgb(mut schema: content.CfgSchema, key: str, label: str, rgb: i64) {
+    add_setting(mut schema, content.CfgField.int(key, 0, 16777215, rgb), label, "Decimal RGB from 0 to 16777215.")
+}
+
+/// Creates Marrow's built-in, client-local settings screen.
+pub fn config_schema() -> content.CfgSchema {
+    let s = content.CfgSchema.for_mod("moreoverlays")
+    if !NATIVE_CONTROLS {
+        let help = "Use F1 to F25, A to Z, 0 to 9, or OFF."
+        add_setting(mut s, content.CfgField.text("controls.light_key", "F7"), "Toggle light overlay", help)
+        add_setting(mut s, content.CfgField.text("controls.chunk_key", "F9"), "Cycle chunk borders", help)
+    }
+    add_setting(mut s, content.CfgField.flag("lightoverlay.spawn_numbers", false), "Show light levels", "Use block light numbers in place of crosses.")
+    add_setting(mut s, content.CfgField.int("lightoverlay.hrange", 0, 32, 16), "Horizontal range", "Blocks in each direction from your position.")
+    add_setting(mut s, content.CfgField.int("lightoverlay.uprange", 0, 32, 4), "Range above", "Blocks above your feet.")
+    add_setting(mut s, content.CfgField.int("lightoverlay.downrange", 0, 32, 16), "Range below", "Blocks below your feet.")
+    add_setting(mut s, content.CfgField.int("lightoverlay.saveLevel", 1, 16, 1), "Safe light level", "The lowest block light level considered safe.")
+    add_setting(mut s, content.CfgField.flag("lightoverlay.ignoreLayer", false), "Ignore headroom", "Show spaces with only one clear block.")
+    add_setting(mut s, content.CfgField.flag("lightoverlay.ignoreSpawnList", false), "Ignore biome exclusions", "Include even biomes without ordinary hostile spawns.")
+    add_setting(mut s, content.CfgField.flag("lightoverlay.simpleCheck", false), "Simple surface check", "Use sturdy top faces without special block exclusions.")
+    add_setting(mut s, content.CfgField.int("lightoverlay.update_interval_frames", 1, 120, 1), "Scan interval", "Rendered frames between light scan batches.")
+    add_setting(mut s, content.CfgField.int("chunkbounds.radius", 0, 8, 1), "Chunk radius", "Extra chunks around the current chunk for corner lines.")
+    add_setting(mut s, content.CfgField.flag("chunkbounds.middle", true), "Show chunk center", "Draw a vertical line through the middle of the current chunk.")
+    add_rgb(mut s, "rendersettings.chunk_edge_color", "Chunk corners", 16711680)
+    add_rgb(mut s, "rendersettings.chunk_grid_color", "Grid", 65280)
+    add_rgb(mut s, "rendersettings.chunk_mid_color", "Chunk center", 16776960)
+    add_rgb(mut s, "rendersettings.spawn_always_color", "Always dark", 16711680)
+    add_rgb(mut s, "rendersettings.spawn_night_color", "Dark at night", 16776960)
+    add_rgb(mut s, "rendersettings.spawn_safe_color", "Safe light", 65280)
+    add_setting(mut s, content.CfgField.float("rendersettings.spawn_line_width", 0.0, 16.0, 2.0), "Cross width", "Thickness of the two diagonal lines. Zero hides crosses.")
+    add_setting(mut s, content.CfgField.float("rendersettings.spawn_number_scale", 0.005, 0.5, 0.07), "Number scale", "Blocks per font pixel for floor numbers.")
+    s
+}
+
+priv fn settings_from_store(s: content.CfgSchema, v: content.CfgStore) -> Settings {
+    Settings {
+        light_key: key_code(v.get_str(s, "controls.light_key").unwrap_or("F7"), marrow.KEY_F7)
+        chunk_key: key_code(v.get_str(s, "controls.chunk_key").unwrap_or("F9"), marrow.KEY_F9)
+        numbers: v.get_bool(s, "lightoverlay.spawn_numbers").unwrap_or(false)
+        range: v.get_int(s, "lightoverlay.hrange").unwrap_or(16).to_i32()
+        up: v.get_int(s, "lightoverlay.uprange").unwrap_or(4).to_i32()
+        down: v.get_int(s, "lightoverlay.downrange").unwrap_or(16).to_i32()
+        safe_level: v.get_int(s, "lightoverlay.saveLevel").unwrap_or(1).to_u8()
+        ignore_head: v.get_bool(s, "lightoverlay.ignoreLayer").unwrap_or(false)
+        ignore_biome: v.get_bool(s, "lightoverlay.ignoreSpawnList").unwrap_or(false)
+        simple: v.get_bool(s, "lightoverlay.simpleCheck").unwrap_or(false)
+        interval: v.get_int(s, "lightoverlay.update_interval_frames").unwrap_or(1).to_u32()
+        radius: v.get_int(s, "chunkbounds.radius").unwrap_or(1).to_i32()
+        middle: v.get_bool(s, "chunkbounds.middle").unwrap_or(true)
+        edge: v.get_int(s, "rendersettings.chunk_edge_color").unwrap_or(16711680).to_u32()
+        grid: v.get_int(s, "rendersettings.chunk_grid_color").unwrap_or(65280).to_u32()
+        center: v.get_int(s, "rendersettings.chunk_mid_color").unwrap_or(16776960).to_u32()
+        always: v.get_int(s, "rendersettings.spawn_always_color").unwrap_or(16711680).to_u32()
+        night: v.get_int(s, "rendersettings.spawn_night_color").unwrap_or(16776960).to_u32()
+        safe: v.get_int(s, "rendersettings.spawn_safe_color").unwrap_or(65280).to_u32()
+        width: v.get_float(s, "rendersettings.spawn_line_width").unwrap_or(2.0).to_f32()
+        scale: v.get_float(s, "rendersettings.spawn_number_scale").unwrap_or(0.07).to_f32()
+    }
+}
+
+priv fn read_settings() -> Settings needs { marrow.Save } {
+    let s = config_schema()
+    let v = content.CfgStore.from_schema(s)
+    for field in s.fields {
+        let value = marrow.Save.cfg_get(field.key, "")
+        if !value.is_empty() {
+            let _ = v.set_str(s, field.key, value)
+        }
+    }
+    settings_from_store(s, v)
+}

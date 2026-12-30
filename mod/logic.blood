@@ -1,0 +1,132 @@
+namespace moreoverlays
+
+@derive(Eq)
+priv struct Settings {
+    light_key: u32
+    chunk_key: u32
+    numbers: bool
+    range: i32
+    up: i32
+    down: i32
+    safe_level: u8
+    ignore_head: bool
+    ignore_biome: bool
+    simple: bool
+    interval: u32
+    radius: i32
+    middle: bool
+    edge: u32
+    grid: u32
+    center: u32
+    always: u32
+    night: u32
+    safe: u32
+    width: f32
+    scale: f32
+}
+
+@derive(Copy, Eq)
+priv enum Border { Off, Corners, Grid, Regions }
+
+@derive(Copy, Eq)
+priv enum Risk { Always, Night, Safe }
+
+@derive(Copy, Eq)
+priv struct Point { x: i32, y: i32, z: i32 }
+
+@derive(Copy, Eq)
+priv struct Surface {
+    supports: bool = false
+    open: bool = false
+    snow: bool = false
+    lit_only: bool = false
+}
+
+@derive(Copy, Eq)
+priv struct Mark {
+    pos: Point
+    level: u8
+    risk: Risk
+    snow: bool
+}
+
+priv fn next_border(mode: Border) -> Border {
+    match mode {
+        .Off => .Corners,
+        .Corners => .Grid,
+        .Grid => .Regions,
+        .Regions => .Off,
+    }
+}
+
+priv fn border_status(mode: Border) -> str {
+    match mode {
+        .Off => "§cChunk Border Overlay: NONE",
+        .Corners => "§cChunk Border Overlay: CORNERS",
+        .Grid => "§cChunk Border Overlay: GRID",
+        .Regions => "§cChunk Border Overlay: REGIONS",
+    }
+}
+
+// Positions are floored before dividing into chunks. Truncating -0.01 gives
+// the wrong chunk on both sides of every negative boundary.
+priv fn floor_block(x: f64) -> i32 {
+    if !std.f64.is_finite(x) { return 0i32 }
+    if x < -30000000.0 { return -30000000i32 }
+    if x > 30000000.0 { return 30000000i32 }
+    let n = x.to_i32()
+    if x < n.to_f64() { n - 1i32 } else { n }
+}
+
+priv fn chunk(x: i32) -> i32 { prim.floor_div_i32(x, 16i32) }
+priv fn region_of(x: i32) -> i32 { prim.floor_div_i32(x, 512i32) }
+
+priv fn region_file(rx: i32, rz: i32) -> str {
+    "region/r.${rx}.${rz}.mca"
+}
+
+priv fn classify(block: u8, sky: u8, level: u8) -> Risk {
+    if block >= level { .Safe }
+    else if sky >= level { .Night }
+    else { .Always }
+}
+
+priv fn mark_color(risk: Risk, cfg: Settings) -> u32 {
+    match risk {
+        .Always => cfg.always,
+        .Night => cfg.night,
+        .Safe => cfg.safe,
+    }
+}
+
+// In the reference a lit floor carries a reading even on glass, on bedrock,
+// over a rail or in a one-high passage. Raising saveLevel changes the colour
+// of that reading, independently of the block-light-zero spawn check.
+priv fn can_mark(floor: Surface, feet: Surface, head: Surface, ignore_head: bool, block: u8) -> bool {
+    floor.supports && feet.open && (block != 0u8 || (!floor.lit_only && !feet.lit_only
+        && (ignore_head || (head.open && !head.lit_only))))
+}
+
+priv fn rgba(rgb: u32) -> u32 { (rgb << 8u32) | 255u32 }
+priv fn imax(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+priv fn imin(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
+
+// Static eligibility is deliberately separate from the light threshold. A
+// bottom slab, for example, has no sturdy top at the next block boundary.
+priv fn surface_rule(solid: bool, clear: bool, transparent: bool, name: str) -> Surface {
+    let no_top = name.contains("_leaves[") || name == "minecraft:honey_block"
+    let restricted = (solid && transparent) || name == "minecraft:bedrock" || name == "minecraft:barrier"
+        || name == "minecraft:glass" || name == "minecraft:tinted_glass"
+        || name.ends_with("_stained_glass") || name.contains("_trapdoor[")
+        || name == "minecraft:ice" || name.starts_with("minecraft:frosted_ice[")
+        || name.starts_with("minecraft:rail[") || name.contains("_rail[")
+        || name.contains("_button[") || name.starts_with("minecraft:redstone_wire[")
+    let blocked = name.starts_with("minecraft:fire[") || name == "minecraft:soul_fire"
+        || name.starts_with("minecraft:nether_portal[") || name == "minecraft:end_portal"
+    Surface {
+        supports: solid && !no_top
+        open: clear && !blocked
+        snow: clear && name.starts_with("minecraft:snow[layers=1]")
+        lit_only: restricted
+    }
+}

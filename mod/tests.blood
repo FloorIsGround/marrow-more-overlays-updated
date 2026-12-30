@@ -1,0 +1,655 @@
+namespace moreoverlays
+
+test "block coordinates use floor at chunk and region seams" {
+    assert floor_block(-0.001) == -1i32
+    assert floor_block(-16.0) == -16i32
+    assert floor_block(-16.001) == -17i32
+    assert floor_block(15.99) == 15i32
+    assert floor_block(-30000001.0) == -30000000i32
+    assert floor_block(30000001.0) == 30000000i32
+    assert chunk(-1i32) == -1i32
+    assert chunk(-16i32) == -1i32
+    assert chunk(-17i32) == -2i32
+    assert region_of(-512i32) == -1i32
+    assert region_of(-513i32) == -2i32
+    assert region_of(511i32) == 0i32
+    assert region_of(512i32) == 1i32
+    assert region_file(region_of(-514i32), region_of(-18i32)) == "region/r.-2.-1.mca"
+}
+
+test "coordinate partitions cover every sampled block exactly once" (seed: u64) {
+    let x = (seed % 60000001u64).to_i32() - 30000000i32
+    let c = chunk(x) * 16i32
+    let r = region_of(x) * 512i32
+    assert c <= x && x < c + 16i32
+    assert r <= x && x < r + 512i32
+    assert region_of(c) == region_of(x)
+    assert floor_block(x.to_f64() + 0.9999) == x
+}
+
+test "every possible 9 by 9 window has unique cache slots" {
+    for x in -9i32..10i32 {
+        for z in -9i32..10i32 {
+            let seen = [false; 81]
+            for i in 0i32..9i32 {
+                for j in 0i32..9i32 {
+                    let slot = tile_slot(x + i, z + j)
+                    assert slot < TILE_SLOTS
+                    assert !seen[slot]
+                    seen[slot] = true
+                }
+            }
+        }
+    }
+}
+
+test "all vanilla light combinations and all supported thresholds" {
+    for block in 0u8..16u8 {
+        for sky in 0u8..16u8 {
+            for level in 1u8..17u8 {
+                let risk = classify(block, sky, level)
+                assert (risk == .Safe) == (block >= level)
+                assert (risk == .Night) == (block < level && sky >= level)
+                assert (risk == .Always) == (block < level && sky < level)
+            }
+        }
+    }
+}
+
+test "surface rules distinguish ground, feet and headroom" {
+    let solid = surface_rule(true, false, false, "minecraft:stone")
+    let air = Surface { open: true }
+    let plant = surface_rule(false, true, false, "minecraft:short_grass")
+    let snow = surface_rule(false, true, false, "minecraft:snow[layers=1]")
+    assert can_mark(solid, air, air, false, 0u8)
+    assert can_mark(solid, plant, air, false, 0u8)
+    assert can_mark(solid, snow, air, false, 0u8) && snow.snow
+    assert !can_mark(solid, solid, air, true, 12u8)
+    assert !can_mark(solid, air, solid, false, 0u8)
+    assert can_mark(solid, air, solid, true, 0u8)
+    assert can_mark(solid, air, solid, false, 1u8)
+    assert !can_mark(Surface {}, air, air, true, 0u8)
+    for id in ["minecraft:glass", "minecraft:blue_stained_glass", "minecraft:bedrock",
+               "minecraft:oak_trapdoor[half=top]", "minecraft:ice"] {
+        let floor = surface_rule(true, false, false, id)
+        assert !can_mark(floor, air, air, false, 0u8)
+        assert can_mark(floor, air, air, false, 1u8)
+    }
+    assert !surface_rule(true, false, false, "minecraft:honey_block").supports
+    assert !surface_rule(true, false, false, "minecraft:oak_leaves[distance=2]").supports
+    let rail = surface_rule(false, true, true, "minecraft:rail[shape=east_west]")
+    assert !can_mark(solid, rail, air, false, 0u8)
+    assert can_mark(solid, rail, air, false, 1u8)
+    assert can_mark(surface_rule(true, false, false, "minecraft:packed_ice"), air, air, false, 0u8)
+    assert !surface_rule(false, true, false, "minecraft:fire[age=0]").open
+    assert !surface_rule(false, true, false, "minecraft:nether_portal[axis=x]").open
+    assert surface_rule(true, false, false, "minecraft:stone_slab[type=top]").supports
+    assert !surface_rule(false, false, false, "minecraft:stone_slab[type=bottom]").supports
+}
+
+test "config defaults and bounded overrides" {
+    let s = config_schema()
+    let v = content.CfgStore.from_schema(s)
+    let cfg = settings_from_store(s, v)
+    assert s.fields.len() == (if NATIVE_CONTROLS { 19u64 } else { 21u64 })
+    assert cfg.light_key == marrow.KEY_F7 && cfg.chunk_key == marrow.KEY_F9
+    assert cfg.up == 4i32 && cfg.down == 16i32 && cfg.range == 16i32
+    assert cfg.safe_level == 1u8 && cfg.interval == 1u32 && !cfg.numbers
+    assert !cfg.ignore_head && !cfg.ignore_biome && !cfg.simple
+    assert cfg.middle && cfg.radius == 1i32
+    assert cfg.edge == 0xFF0000u32 && cfg.grid == 0x00FF00u32 && cfg.center == 0xFFFF00u32
+    assert cfg.always == cfg.edge && cfg.night == cfg.center && cfg.safe == cfg.grid
+    assert cfg.width == 2.0f32 && cfg.scale == 0.07f32
+    let _ = v.set_str(s, "lightoverlay.spawn_numbers", "true")
+    let _ = v.set_str(s, "lightoverlay.hrange", "2")
+    let _ = v.set_str(s, "rendersettings.spawn_night_color", "65535")
+    let _ = v.set_str(s, "rendersettings.spawn_number_scale", "0.125")
+    let _ = v.set_str(s, "lightoverlay.update_interval_frames", "0")
+    let _ = v.set_str(s, "chunkbounds.radius", "4294967296")
+    let custom = settings_from_store(s, v)
+    assert custom.numbers && custom.range == 2i32
+    assert custom.night == 65535u32 && custom.scale == 0.125f32
+    assert custom.interval >= 1u32 && custom.radius <= 8i32
+}
+
+test "chunk modes use 16-block corners, center and wall spacing" {
+    let schema = config_schema()
+    let cfg = settings_from_store(schema, content.CfgStore.from_schema(schema))
+    let cam = marrow.camera_pose_empty()
+    cam.x = 7.5
+    cam.y = -58.38
+    cam.z = 3.5
+    let p = Point { x: 7i32, y: -60i32, z: 3i32 }
+    let lines: Vec<marrow.BeamSegment> = []
+    let mode = Border.Off
+    mode = next_border(mode)
+    borders(mut lines, cam, p, mode, cfg, -64i32, 320i32)
+    assert mode == .Corners && lines.len() == 17u64
+    assert lines[0].rel_start[0] == -23.5f32 && lines[0].rel_start[2] == -19.5f32
+    assert lines[15].rel_end[0] == 24.5f32 && lines[15].rel_end[2] == 28.5f32
+    assert lines[16].rel_start[0] == 0.5f32 && lines[16].rel_start[2] == 4.5f32
+    assert lines[16].rgba_start == marrow.pack_rgba_le(0xFFFF00FFu32)
+    mode = next_border(mode)
+    lines.clear()
+    borders(mut lines, cam, p, mode, cfg, -64i32, 320i32)
+    assert mode == .Grid && lines.len() == 13u64 + 64u64 + 385u64 * 4u64
+    for line in lines {
+        assert line.width == 1.0f32 && line.rgba_start == line.rgba_end
+        assert line.uv_flags[0] == marrow.BEAM_PIXEL_WIDTH
+        if line.rgba_start == marrow.pack_rgba_le(0x00FF00FFu32) {
+            assert line.rel_start[0] == -7.5f32 || line.rel_start[0] == 8.5f32
+                || line.rel_start[2] == -3.5f32 || line.rel_start[2] == 12.5f32
+        }
+    }
+    mode = next_border(mode)
+    lines.clear()
+    borders(mut lines, cam, p, mode, cfg, -64i32, 320i32)
+    assert mode == .Regions && lines.len() == 128u64 + 25u64 * 4u64 + 17u64
+    assert lines[4].rel_start[0] - lines[0].rel_start[0] == 16.0f32
+    mode = next_border(mode)
+    lines.clear()
+    borders(mut lines, cam, p, mode, cfg, -64i32, 320i32)
+    assert mode == .Off && lines.is_empty()
+}
+
+test "overlapping negative chunks and large world coordinates preserve precision" {
+    let schema = config_schema()
+    let cfg = settings_from_store(schema, content.CfgStore.from_schema(schema))
+    cfg.radius = 0i32
+    cfg.middle = false
+    let cam = marrow.camera_pose_empty()
+    cam.x = -29999999.625
+    cam.z = -0.25
+    let p = Point { x: -30000000i32, y: 72i32, z: -1i32 }
+    let lines: Vec<marrow.BeamSegment> = []
+    borders(mut lines, cam, p, .Corners, cfg, 0i32, 256i32)
+    assert lines.len() == 4u64
+    assert lines[0].rel_start[0] == -0.375f32 && lines[0].rel_start[2] == -15.75f32
+    let mark = Mark { pos: p, level: 0u8, risk: .Night, snow: false }
+    cross(mut lines, cam, mark, cfg)
+    assert lines.len() == 6u64
+    assert lines[4].rel_start[0] == -0.375f32 && lines[4].rel_end[0] == 0.625f32
+    assert lines[5].rel_start[2] == 0.25f32 && lines[5].rel_end[2] == -0.75f32
+    mark.risk = .Safe
+    cross(mut lines, cam, mark, cfg)
+    assert lines.len() == 6u64
+}
+
+test "floor text selects each light value without billboarding or a shadow" {
+    let schema = config_schema()
+    let cfg = settings_from_store(schema, content.CfgStore.from_schema(schema))
+    let p = Point { x: -4i32, y: 65i32, z: 0i32 }
+    let bytes = std.bytes.of_str(LEVELS)
+    for n in 0u8..16u8 {
+        let m = Mark { pos: p, level: n, risk: .Safe, snow: false }
+        let t = number(m, cfg)
+        let start = t.text_off.to_u64()
+        assert std.text.from_utf8_lossy(bytes.view_of()[start..start + t.text_len.to_u64()]) == "${n}"
+        assert t.rgba == 0x00FF00FFu32 && t.bg_rgba == 0u32
+        assert t.quat[0] < 0.0f32 && t.quat[3] == -t.quat[0]
+        assert (t.flags & marrow.WORLD_TEXT_FLAG_FULLBRIGHT) != 0u16
+        assert t.scale == 0.07f32 && t.pos[1] == 65.02
+        assert t.pos[2] == 0.59
+    }
+}
+
+test "a held, released or suppressed binding never grabs input" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let id = marrow.world_identity_empty()
+    id.world_epoch = 1u64
+    id.dim_epoch = 1u64
+    marrow.sim_set_world_identity(sim, id)
+    marrow.sim_set_window_focused(sim, true)
+    let info = marrow.world_info_empty()
+    info.min_y = -64i32
+    info.height = 384i32
+    marrow.sim_set_world_info(sim, 0i32, info)
+    let light = marrow.channel_hash(LIGHT_KEY)
+    let border = marrow.channel_hash(BORDER_KEY)
+    provide { marrow.SimHost(sim) } {
+        on_config_reload()
+        assert marrow.state_try_claim_client<Overlay>() is .Missing
+        assert !on_client_tick()
+        on_world_render_instanced()
+        let .Ready { lease: idle } = marrow.state_try_claim_client<Overlay>() else { assert false; return }
+        assert !active(idle.value) && idle.value.scan.tiles.is_empty() && idle.value.lines.is_empty()
+        marrow.state_release(move idle)
+        marrow.sim_set_key(sim, marrow.KEY_F7, true)
+        marrow.sim_set_key(sim, marrow.KEY_F9, true)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            marrow.sim_set_keybind(mut s, light, true)
+            marrow.sim_set_keybind(mut s, border, true)
+        })
+        for _i in 0u32..24u32 {
+            assert !on_client_tick()
+            assert marrow.Input.keybind_down(light) && marrow.Input.keybind_down(border)
+            assert marrow.Input.key_down(marrow.KEY_F7) && marrow.Input.key_down(marrow.KEY_F9)
+            let .Ready { lease: held } = marrow.state_try_claim_client<Overlay>() else { assert false; return }
+            assert held.value.light && held.value.border == .Corners
+            marrow.state_release(move held)
+            marrow.sim_advance_frame(sim)
+        }
+        marrow.sim_set_key(sim, marrow.KEY_F7, false)
+        marrow.sim_set_key(sim, marrow.KEY_F9, false)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            marrow.sim_set_keybind(mut s, light, false)
+            marrow.sim_set_keybind(mut s, border, false)
+        })
+        assert !on_client_tick()
+        assert !marrow.Input.keybind_down(light) && !marrow.Input.keybind_down(border)
+        assert !marrow.Input.key_down(marrow.KEY_F7) && !marrow.Input.key_down(marrow.KEY_F9)
+        marrow.sim_set_gui_screen(sim, true, 5u32)
+        for i in 0i32..3i32 {
+            marrow.sim_advance_frame(sim)
+            if i == 1i32 {
+                marrow.sim_set_gui_screen(sim, false, 0u32)
+                marrow.sim_set_window_focused(sim, false)
+            }
+            if i == 2i32 { marrow.sim_set_window_focused(sim, true) }
+            marrow.sim_tap_key(sim, marrow.KEY_F7)
+            marrow.sim_tap_key(sim, marrow.KEY_F9)
+            std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+                marrow.sim_tap_keybind(mut s, light)
+                marrow.sim_tap_keybind(mut s, border)
+            })
+            assert !on_client_tick()
+            let .Ready { lease: tapped } = marrow.state_try_claim_client<Overlay>() else { assert false; return }
+            assert tapped.value.light == (i != 2i32)
+            assert tapped.value.border == (if i == 2i32 { Border.Grid } else { Border.Corners })
+            marrow.state_release(move tapped)
+        }
+        marrow.sim_advance_frame(sim)
+        id.dim = -1i32
+        id.dim_epoch += 1u64
+        marrow.sim_set_world_identity(sim, id)
+        on_world_render_instanced()
+        let .Ready { lease: switched } = marrow.state_try_claim_client<Overlay>() else { assert false; return }
+        assert !active(switched.value) && switched.value.filename.is_empty()
+        marrow.state_release(move switched)
+        on_shutdown()
+    }
+}
+
+test "light, block and unload changes invalidate cached tiles" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let info = marrow.world_info_empty()
+    info.min_y = -64i32
+    info.height = 384i32
+    marrow.sim_set_world_info(sim, 0i32, info)
+    marrow.sim_set_chunk_loaded(sim, 0i32, -1i32, -1i32, true)
+    let stone = marrow.block_facts_empty()
+    stone.flags = marrow.BLOCK_KNOWN | marrow.BLOCK_STURDY_UP
+    stone.box_count = 1u32
+    marrow.sim_set_block_facts(sim, 7u32, stone)
+    let schema = config_schema()
+    let cfg = settings_from_store(schema, content.CfgStore.from_schema(schema))
+    cfg.range = 2i32
+    let p = Point { x: -4i32, y: 68i32, z: -4i32 }
+    let cam = marrow.camera_pose_empty()
+    let lines: Vec<marrow.BeamSegment> = []
+    let labels: Vec<marrow.WorldTextCmd> = []
+    let cache = Scanner {}
+    provide { marrow.SimHost(sim) } {
+        marrow.WorldWrite.set_block(0i32, -4i32, 67i32, -4i32, 7u32)
+        marrow.WorldWrite.set_block(0i32, -6i32, 67i32, -3i32, 7u32)
+        marrow.WorldWrite.set_block(0i32, -7i32, 67i32, -3i32, 7u32)
+        scan_and_draw(mut cache, cfg, p, cam, -64i32, 320i32, mut lines, mut labels)
+        assert cache.order.len() == 1u64
+        assert lines.len() == 4u64 && labels.is_empty()
+        let slot = tile_slot(-1i32, -1i32)
+        assert cache.tiles[slot].marks.len() == 3u64
+        assert cache.tiles[slot].ready && !cache.tiles[slot].dirty
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.dims[0].lights.insert(marrow.pack_block_pos(-4i32, 68i32, -4i32), 0xFEu8)
+            s.dims[0].lights.insert(marrow.pack_block_pos(-6i32, 68i32, -3i32), 0u8)
+        })
+        let _ = marrow.sim_push_chunk_event(sim, 0i32, -1i32, -1i32, marrow.CHUNK_EVENT_LIGHT, -4i16, 256u64, 1u32)
+        lines.clear()
+        scan_and_draw(mut cache, cfg, p, cam, -64i32, 320i32, mut lines, mut labels)
+        assert lines.len() == 2u64 && lines[0].rgba_start == marrow.pack_rgba_le(0xFF0000FFu32)
+        assert lines[0].rel_start[0] == -6.0f32 && lines[0].rel_start[2] == -3.0f32
+        marrow.WorldWrite.set_block(0i32, -6i32, 67i32, -3i32, 0u32)
+        lines.clear()
+        scan_and_draw(mut cache, cfg, p, cam, -64i32, 320i32, mut lines, mut labels)
+        assert lines.is_empty()
+        cfg.numbers = true
+        cache = Scanner {}
+        scan_and_draw(mut cache, cfg, p, cam, -64i32, 320i32, mut lines, mut labels)
+        assert labels.len() == 1u64 && labels[0].text_len == 2u16
+        assert labels[0].text_off == 18u32 && labels[0].rgba == 0x00FF00FFu32
+        labels.clear()
+        cache.skip = 30u32
+        marrow.sim_set_chunk_loaded(sim, 0i32, -1i32, -1i32, false)
+        scan_and_draw(mut cache, cfg, p, cam, -64i32, 320i32, mut lines, mut labels)
+        assert labels.is_empty() && cache.order.is_empty()
+        assert !cache.tiles[slot].ready && cache.tiles[slot].marks.is_empty()
+    }
+}
+
+test "frustum keeps edge crossings, rotated views and large glyphs" {
+    let schema = config_schema()
+    let cfg = settings_from_store(schema, content.CfgStore.from_schema(schema))
+    let m = marrow.camera_matrices_empty()
+    m.flags = marrow.CAM_MAT_VALID
+    m.cam_pos.x = -29999999.5
+    m.cam_pos.y = 70.0
+    m.cam_pos.z = 3.5
+    for i in 0u64..4u64 { m.view[5u64 * i] = 1.0f32 }
+    // 90 degree square perspective, looking down negative Z.
+    m.proj[0] = 1.0f32
+    m.proj[5] = 1.0f32
+    m.proj[11] = -1.0f32
+    let v = frustum(.Some(m), cfg)
+    let p = Point { x: -30000000i32, y: 70i32, z: -1i32 }
+    assert visible(v, p)
+    p.x += 5i32
+    assert visible(v, p)
+    p.x += 2i32
+    assert !visible(v, p)
+    cfg.numbers = true
+    cfg.scale = 0.5f32
+    assert visible(frustum(.Some(m), cfg), p)
+    p.z = 14i32
+    assert !visible(v, p)
+    m.view[0] = -1.0f32
+    m.view[10] = -1.0f32
+    assert visible(frustum(.Some(m), cfg), p)
+    assert visible(frustum(.None, cfg), p)
+}
+
+// Structural benchmark against a deliberately simple uncached cuboid scan.
+// The fixture is 33×33×21 plus the floor and head read by the reference.
+// Count actual refreshes rather than drawing timing conclusions from SimHost.
+test "stationary scan matches a brute force pass with bounded incremental reads" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let info = marrow.world_info_empty()
+    info.min_y = -64i32
+    info.height = 384i32
+    marrow.sim_set_world_info(sim, 0i32, info)
+    for x in -1i32..2i32 {
+        for z in -1i32..2i32 { marrow.sim_set_chunk_loaded(sim, 0i32, x, z, true) }
+    }
+    let stone = marrow.block_facts_empty()
+    stone.flags = marrow.BLOCK_KNOWN | marrow.BLOCK_STURDY_UP
+    stone.box_count = 1u32
+    marrow.sim_set_block_facts(sim, 7u32, stone)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        for x in -16i32..24i32 {
+            for z in -16i32..24i32 {
+                s.dims[0].blocks.insert(marrow.pack_block_pos(x, 63i32, z), 7u32)
+                let block = prim.floor_mod_i32(x + 3i32 * z, 16i32).to_u8()
+                let sky = if z < 0i32 { 0u8 } else { 0xF0u8 }
+                s.dims[0].lights.insert(marrow.pack_block_pos(x, 64i32, z), sky | block)
+            }
+        }
+    })
+    let newest = 0u64
+    for _ in 0u32..173u32 {
+        newest = marrow.sim_push_chunk_event(sim, 0i32, 0i32, 0i32, marrow.CHUNK_EVENT_LIGHT, -4i16, 256u64, 1u32)
+    }
+    let schema = config_schema()
+    let cfg = settings_from_store(schema, content.CfgStore.from_schema(schema))
+    cfg.numbers = true
+    let p = Point { x: 0i32, y: 64i32, z: 0i32 }
+    let cache = Scanner {}
+    provide { marrow.SimHost(sim) } {
+        let raw = Vec.filled<u32>(25047u64, marrow.BLOCK_UNLOADED)
+        let n = marrow.WorldRead.get_blocks(0i32, -16i32, 47i32, -16i32, 33u32, 23u32, 33u32, mut raw.view_of_mut())
+        assert n == 25047u32
+        let expected = [255u8; 1089]
+        for y in 0u64..21u64 {
+            for i in 0u64..1089u64 {
+                let base = y * 1089u64 + i
+                if raw[base] == 7u32 && raw[base + 1089u64] == 0u32 && raw[base + 2178u64] == 0u32 {
+                    let (block, sky) = marrow.WorldRead.light_at(0i32,
+                        (i % 33u64).to_i32() - 16i32, y.to_i32() + 48i32, (i / 33u64).to_i32() - 16i32)
+                    expected[i] = (sky << 4u8) | block
+                }
+            }
+        }
+        let reads = 0u32
+        for frame in 0u32..60u32 {
+            changed(mut cache, 0i32)
+            assert cache.cursor == newest
+            prepare(mut cache, cfg)
+            plan_tiles(mut cache, p, cfg.range, 0i32, 48i32, 68i32)
+            assert cache.order.len() == 25u64
+            let n_read = update_tiles(mut cache, 0i32, 46i32, 70i32, cfg)
+            assert n_read <= 4u32
+            if frame >= 7u32 { assert n_read == 0u32 }
+            reads += n_read
+        }
+        assert reads == 25u32
+        let seen = [false; 1089]
+        for slot in cache.order {
+            for mark in cache.tiles[slot].marks {
+                let x = mark.pos.x
+                let z = mark.pos.z
+                if x < -16i32 || x > 16i32 || z < -16i32 || z > 16i32 { continue }
+                let i = ((z + 16i32) * 33i32 + x + 16i32).to_u64()
+                assert !seen[i] && mark.pos.y == 64i32
+                assert mark.level == (expected[i] & 15u8)
+                assert mark.risk == classify(expected[i] & 15u8, expected[i] >> 4u8, 1u8)
+                seen[i] = true
+            }
+        }
+        for b in seen { assert b }
+        p.x = 1i32
+        plan_tiles(mut cache, p, cfg.range, 0i32, 46i32, 70i32)
+        assert update_tiles(mut cache, 0i32, 44i32, 72i32, cfg) == 0u32
+        p.x = 8i32
+        plan_tiles(mut cache, p, cfg.range, 0i32, 48i32, 68i32)
+        assert update_tiles(mut cache, 0i32, 46i32, 70i32, cfg) == 4u32
+        assert update_tiles(mut cache, 0i32, 46i32, 70i32, cfg) == 1u32
+        let _ = marrow.sim_push_chunk_event(sim, 0i32, 0i32, 0i32, marrow.CHUNK_EVENT_BLOCKS, -4i16, 256u64, 1u32)
+        changed(mut cache, 0i32)
+        assert update_tiles(mut cache, 0i32, 46i32, 70i32, cfg) == 4u32
+        assert update_tiles(mut cache, 0i32, 46i32, 70i32, cfg) == 0u32
+
+        // A missed event is a gap even when the remaining event belongs to another dimension.
+        let _ = marrow.sim_push_chunk_event(sim, 0i32, 0i32, 0i32, marrow.CHUNK_EVENT_LIGHT, -4i16, 256u64, 1u32)
+        marrow.sim_clear_chunk_events(sim)
+        let _ = marrow.sim_push_chunk_event(sim, -1i32, 0i32, 0i32, marrow.CHUNK_EVENT_LIGHT, 0i16, 1u64, 1u32)
+        changed(mut cache, 0i32)
+        for slot in cache.order { assert cache.tiles[slot].marks.is_empty() }
+    }
+}
+
+test "random input streams respect screen, focus and both release edges" (seed: u64) {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let id = marrow.world_identity_empty()
+    id.world_epoch = 1u64
+    id.dim_epoch = 1u64
+    marrow.sim_set_world_identity(sim, id)
+    let light = marrow.channel_hash(LIGHT_KEY)
+    let border = marrow.channel_hash(BORDER_KEY)
+    let bits = seed
+    let light_held = false
+    let border_held = false
+    let lit = false
+    let mode = 0u32
+    let order = [Border.Off, Border.Corners, Border.Grid, Border.Regions]
+    provide { marrow.SimHost(sim) } {
+        for _ in 0u32..64u32 {
+            bits = bits.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+            let a = (bits >> 56u64).to_u8()
+            let l = (a & 1u8) != 0u8
+            let b = (a & 2u8) != 0u8
+            let focus = (a & 12u8) != 12u8
+            let menu = (a & 48u8) == 48u8
+            marrow.sim_set_window_focused(sim, focus)
+            marrow.sim_set_gui_screen(sim, menu, 0u32)
+            marrow.sim_set_key(sim, marrow.KEY_F7, l)
+            marrow.sim_set_key(sim, marrow.KEY_F9, b)
+            std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+                marrow.sim_set_keybind(mut s, light, l)
+                marrow.sim_set_keybind(mut s, border, b)
+            })
+            if focus && !menu {
+                if l && !light_held { lit = !lit }
+                if b && !border_held { mode = (mode + 1u32) % 4u32 }
+            }
+            light_held = l
+            border_held = b
+            assert !on_client_tick()
+            assert marrow.Input.keybind_down(light) == l
+            assert marrow.Input.keybind_down(border) == b
+            assert marrow.Input.key_down(marrow.KEY_F7) == l
+            assert marrow.Input.key_down(marrow.KEY_F9) == b
+            if marrow.state_try_claim_client<Overlay>() is .Ready { lease } {
+                assert lease.value.light == lit && lease.value.border == order[mode.to_u64()]
+                marrow.state_release(move lease)
+            } else {
+                assert !lit && mode == 0u32
+            }
+            marrow.sim_advance_frame(sim)
+        }
+        on_shutdown()
+        assert marrow.state_try_claim_client<Overlay>() is .Missing
+    }
+}
+
+test "region HUD, client settings reload and shutdown share one instance" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let id = marrow.world_identity_empty()
+    id.world_epoch = 1u64
+    id.dim_epoch = 1u64
+    marrow.sim_set_world_identity(sim, id)
+    marrow.sim_set_window_focused(sim, true)
+    let info = marrow.world_info_empty()
+    info.min_y = -64i32
+    info.height = 384i32
+    marrow.sim_set_world_info(sim, 0i32, info)
+    let border = marrow.channel_hash(BORDER_KEY)
+    provide { marrow.SimHost(sim) } {
+        on_hud_2d()
+        for _ in 0u32..3u32 {
+            marrow.sim_tap_key(sim, marrow.KEY_F9)
+            std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+                marrow.sim_tap_keybind(mut s, border)
+            })
+            assert !on_client_tick()
+            marrow.sim_advance_frame(sim)
+        }
+        on_world_render_instanced()
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.record_draws = true
+            s.glyphs.clear()
+        })
+        on_hud_2d()
+        marrow.sim_set_gui_screen(sim, true, 5u32)
+        on_hud_2d()
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            assert s.glyphs.len() == 1u64
+            let label = s.glyphs[0]
+            assert label.content == "region/r.0.0.mca" && label.x == 10.0f32 && label.y == 10.0f32
+            assert label.flags == marrow.GLYPH_FLAG_SHADOW && label.rgba == 0xFFFFFFFFu32
+        })
+        let .Ready { lease: before } = marrow.state_try_claim_client<Overlay>() else { assert false; return }
+        before.value.scan.skip = 9u32
+        marrow.state_release(move before)
+        on_config_reload()
+        let .Ready { lease: same } = marrow.state_try_claim_client<Overlay>() else { assert false; return }
+        assert same.value.scan.skip == 9u32
+        marrow.state_release(move same)
+        marrow.Save.cfg_set("lightoverlay.spawn_numbers", "true")
+        on_config_reload()
+        let .Ready { lease: after } = marrow.state_try_claim_client<Overlay>() else { assert false; return }
+        assert after.value.border == .Regions && after.value.scan.skip == 0u32
+        let .Some(updated) = after.value.cfg else { assert false; return }
+        assert updated.numbers
+        marrow.state_release(move after)
+        on_shutdown()
+        assert marrow.state_try_claim_client<Overlay>() is .Missing
+    }
+}
+
+test "scan windows never collide or overrun a tile or chunk table" (seed: u64, mut t: std.Tape) {
+    let radius = t.pick(33u64).to_i32()
+    let x = t.pick(60000001u64).to_i32() - 30000000i32
+    let z = t.pick(60000001u64).to_i32() - 30000000i32
+    let low_x = prim.floor_div_i32(x - radius, 8i32)
+    let low_z = prim.floor_div_i32(z - radius, 8i32)
+    let high_x = prim.floor_div_i32(x + radius, 8i32)
+    let high_z = prim.floor_div_i32(z + radius, 8i32)
+    let seen = [false; 81]
+    for tx in low_x..high_x + 1i32 {
+        for tz in low_z..high_z + 1i32 {
+            let slot = tile_slot(tx, tz)
+            let col = chunk(tx * 8i32) - chunk(x - radius)
+            let row = chunk(tz * 8i32) - chunk(z - radius)
+            assert 0i32 <= col && col < 5i32
+            assert 0i32 <= row && row < 5i32
+            assert !seen[slot]
+            seen[slot] = true
+        }
+    }
+    let up = t.pick(33u64).to_i32()
+    let down = t.pick(33u64).to_i32()
+    let feet = (seed % 9000u64).to_i32() - 512i32
+    let lo = imax(-63i32, feet - down)
+    let hi = imin(319i32, feet + up)
+    if lo <= hi {
+        let a = imax(-63i32, lo - 2i32)
+        let b = imin(319i32, hi + 2i32)
+        assert b - a + 3i32 <= 71i32
+    }
+}
+
+test "key choices include function keys, letters, digits and unbinding" {
+    assert key_code("F25", 0u32) == 314u32
+    assert key_code("f1", 0u32) == marrow.KEY_F1
+    assert key_code("F7", 0u32) == marrow.KEY_F7
+    assert key_code("F", 0u32) == 70u32
+    assert key_code("k", 0u32) == 75u32
+    assert key_code("0", 0u32) == 48u32
+    assert key_code("OFF", 296u32) == 0u32
+    for invalid in ["", "F-1", "F0", "F26", "F100", "Hi", "…"] {
+        assert key_code(invalid, marrow.KEY_F9) == marrow.KEY_F9
+    }
+}
+
+test "short taps between ticks respect a custom key and a disabled action" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let id = marrow.world_identity_empty()
+    id.world_epoch = 1u64
+    id.dim_epoch = 1u64
+    marrow.sim_set_world_identity(sim, id)
+    marrow.sim_set_window_focused(sim, true)
+    provide { marrow.SimHost(sim) } {
+        marrow.Save.cfg_set("controls.light_key", "K")
+        marrow.Save.cfg_set("controls.chunk_key", "OFF")
+        marrow.sim_tap_key(sim, marrow.KEY_F7)
+        marrow.sim_tap_key(sim, marrow.KEY_F9)
+        marrow.sim_begin_client_tick(sim)
+        assert !on_client_tick()
+        marrow.sim_end_client_tick(sim)
+        let .Ready { lease: old } = marrow.state_try_claim_client<Overlay>() else { assert false; return }
+        assert !active(old.value)
+        marrow.state_release(move old)
+        if NATIVE_CONTROLS {
+            std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+                marrow.sim_tap_keybind(mut s, marrow.channel_hash(LIGHT_KEY))
+            })
+        } else {
+            marrow.sim_set_key(sim, 75u32, true)
+            marrow.sim_set_key(sim, 75u32, false)
+        }
+        for _ in 0u32..3u32 { marrow.sim_advance_frame(sim) }
+        for _ in 0u32..2u32 {
+            marrow.sim_begin_client_tick(sim)
+            assert !on_client_tick()
+            marrow.sim_end_client_tick(sim)
+            let .Ready { lease } = marrow.state_try_claim_client<Overlay>() else { assert false; return }
+            assert lease.value.light && lease.value.border == .Off
+            marrow.state_release(move lease)
+        }
+        on_shutdown()
+    }
+}

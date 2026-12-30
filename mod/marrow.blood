@@ -1,0 +1,23 @@
+Mod {
+    id: "moreoverlays"
+    name: "More Overlays Updated (Unofficial Marrow Port)"
+    version: "0.1.0"
+    license: "MIT"
+    sdk: "^0.3.25"
+    side: .Client
+    mc: ["26.4.1"]
+    caps: [.Input, .Hud, .Render, .WorldRead, .Save]
+    hooks: [.Shutdown, .ClientTick, .ConfigReload, .WorldRenderInstanced, .Hud2d]
+    deps: []
+    has_config_screen: true
+    client_config: [
+        "controls.light_key", "controls.chunk_key",
+        "lightoverlay.spawn_numbers", "lightoverlay.uprange", "lightoverlay.downrange",
+        "lightoverlay.hrange", "lightoverlay.ignoreLayer", "lightoverlay.ignoreSpawnList",
+        "lightoverlay.simpleCheck", "lightoverlay.saveLevel", "lightoverlay.update_interval_frames",
+        "chunkbounds.radius", "chunkbounds.middle",
+        "rendersettings.chunk_edge_color", "rendersettings.chunk_grid_color", "rendersettings.chunk_mid_color",
+        "rendersettings.spawn_always_color", "rendersettings.spawn_night_color", "rendersettings.spawn_safe_color",
+        "rendersettings.spawn_line_width", "rendersettings.spawn_number_scale"
+    ]
+}

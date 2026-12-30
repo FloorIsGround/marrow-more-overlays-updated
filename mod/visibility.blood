@@ -1,0 +1,51 @@
+namespace moreoverlays
+
+// The world text queue is shared with other client mods. Reject a marker only
+// if its entire footprint lies beyond a side of the camera's clip volume.
+// The host matrices include view bobbing, roll, zoom and portal distortion.
+priv struct Frustum {
+    valid: bool = false
+    x: f64 = 0.0
+    y: f64 = 0.0
+    z: f64 = 0.0
+    planes: [[f32; 4]; 4] = [[0.0f32; 4]; 4]
+}
+
+priv fn frustum(snapshot: Option<marrow.CameraMatrices>, cfg: Settings) -> Frustum {
+    let .Some(m) = snapshot else { return Frustum {} }
+    if (m.flags & marrow.CAM_MAT_VALID) == 0u32 || !marrow.camera_matrices_valid(m) {
+        return Frustum {}
+    }
+    let out = Frustum { valid: true, x: m.cam_pos.x, y: m.cam_pos.y, z: m.cam_pos.z }
+    let size = if cfg.numbers { 6.5f32 * cfg.scale + 0.15f32 } else { 0.75f32 }
+    // w ± x and w ± y in clip space. Compose each row with the
+    // column-major view matrix only once per frame.
+    for i in 0u64..4u64 {
+        let axis = i / 2u64
+        let sign = if i % 2u64 == 0u64 { 1.0f32 } else { -1.0f32 }
+        let p = [0.0f32; 4]
+        for j in 0u64..4u64 {
+            p[j] = m.proj[j * 4u64 + 3u64] + sign * m.proj[j * 4u64 + axis]
+        }
+        let plane = [0.0f32; 4]
+        for j in 0u64..4u64 {
+            for k in 0u64..4u64 {
+                plane[j] += p[k] * m.view[j * 4u64 + k]
+            }
+        }
+        plane[3] += size * (std.f32.abs(plane[0]) + std.f32.abs(plane[2])) + 0.2f32 * std.f32.abs(plane[1])
+        out.planes[i] = plane
+    }
+    out
+}
+
+priv fn visible(view: Frustum, p: Point) -> bool {
+    if !view.valid { return true }
+    let x = (p.x.to_f64() + 0.5 - view.x).to_f32()
+    let y = (p.y.to_f64() - view.y).to_f32()
+    let z = (p.z.to_f64() + 0.5 - view.z).to_f32()
+    for side in view.planes {
+        if side[0] * x + side[1] * y + side[2] * z + side[3] < 0.0f32 { return false }
+    }
+    true
+}

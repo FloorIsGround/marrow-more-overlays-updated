@@ -1,0 +1,266 @@
+namespace moreoverlays
+
+// 8x8 tiles never cross a chunk boundary. The largest inclusive horizontal
+// window is 65 blocks wide and touches at most nine tiles per axis. Each
+// world tile maps to a unique slot while it remains in that window.
+priv const TILE_SLOTS: u64 = 81u64
+priv const TILES_PER_BATCH: u32 = 4u32
+priv const MARKS_PER_TILE: u64 = 384u64
+priv const MAX_MARKS: u64 = 4096u64
+
+priv struct Tile {
+    tx: i32 = 0i32
+    tz: i32 = 0i32
+    min_y: i32 = 0i32
+    max_y: i32 = 0i32
+    dirty: bool = true
+    ready: bool = false
+    marks: Vec<Mark> = []
+}
+
+priv struct Scanner {
+    tiles: Vec<Tile> = []
+    order: Vec<u64> = []
+    blocks: Vec<u32> = []
+    facts: Vec<FactSlot> = []
+    excluded: Vec<u32> = []
+    cursor: u64 = 0u64
+    skip: u32 = 0u32
+    refresh: u64 = 0u64
+}
+
+priv fn tile_slot(x: i32, z: i32) -> u64 {
+    (prim.floor_mod_i32(z, 9i32) * 9i32 + prim.floor_mod_i32(x, 9i32)).to_u64()
+}
+
+priv fn prepare(mut scan: Scanner, cfg: Settings) needs { marrow.Data } {
+    if !scan.tiles.is_empty() { return }
+    scan.order.reserve(TILE_SLOTS)
+    scan.tiles.reserve(TILE_SLOTS)
+    while scan.tiles.len() < TILE_SLOTS { scan.tiles.push(Tile {}) }
+    // 65 scan levels plus a two-level movement margin and one neighbor each side.
+    scan.blocks = Vec.filled<u32>(71u64 * 64u64, marrow.BLOCK_UNLOADED)
+    scan.facts = Vec.filled<FactSlot>(4096u64, FactSlot {})
+    if !cfg.ignore_biome { scan.excluded = excluded_biomes() }
+}
+
+priv fn forget(mut tile: Tile) {
+    tile.ready = false
+    tile.dirty = true
+    tile.marks.clear()
+}
+
+// At activation or after a ring gap every tile starts empty. Seek past the
+// retained history before scanning the live world. Reading 64 old changes
+// per frame instead can repeatedly evict freshly scanned tiles for seconds.
+priv fn latest_event(seq: u64) -> u64 needs { marrow.WorldRead } {
+    let last = seq
+    let stride = marrow.CHUNK_EVENT_RING_CAP.to_u64()
+    let event = [marrow.chunk_event_empty()]
+    while stride != 0u64 {
+        if last <= 0xFFFFFFFFFFFFFFFFu64 - stride
+            && marrow.WorldRead.chunk_events(last + stride - 1u64, mut event) > 0u32 {
+            last = event[0].seq
+        }
+        stride /= 2u64
+    }
+    last
+}
+
+priv fn changed(mut scan: Scanner, dim: i32) needs { marrow.WorldRead } {
+    let events = [marrow.chunk_event_empty(); 64]
+    let count = marrow.WorldRead.chunk_events(scan.cursor, mut events)
+    if count == 0u32 { return }
+    if scan.tiles.is_empty() || events[0].seq - scan.cursor > 1u64 {
+        let j = 0u64
+        while j < scan.tiles.len() {
+            forget(mut scan.tiles[j])
+            j += 1u64
+        }
+        let last = events[count.to_u64() - 1u64].seq
+        scan.cursor = if count == 64u32 { latest_event(last) } else { last }
+        scan.skip = 0u32
+        return
+    }
+    let i = 0u64
+    while i < count.to_u64() {
+        let ev = events[i]
+        scan.cursor = ev.seq
+        if ev.dim == dim {
+            let k = 0i32
+            while k < 4i32 {
+                let tx = ev.cx * 2i32 + k % 2i32
+                let tz = ev.cz * 2i32 + k / 2i32
+                let slot = tile_slot(tx, tz)
+                if scan.tiles[slot].tx == tx && scan.tiles[slot].tz == tz {
+                    if (ev.kind_mask & (marrow.CHUNK_EVENT_LOAD | marrow.CHUNK_EVENT_UNLOAD)) != 0u16 {
+                        forget(mut scan.tiles[slot])
+                    } else {
+                        scan.tiles[slot].dirty = true
+                    }
+                }
+                k += 1i32
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn visit(mut scan: Scanner, tx: i32, tz: i32, loaded: bool, lo: i32, hi: i32) {
+    let index = tile_slot(tx, tz)
+    if !loaded {
+        forget(mut scan.tiles[index])
+        return
+    }
+    if scan.tiles[index].tx != tx || scan.tiles[index].tz != tz {
+        forget(mut scan.tiles[index])
+        scan.tiles[index].tx = tx
+        scan.tiles[index].tz = tz
+    }
+    if lo < scan.tiles[index].min_y || hi > scan.tiles[index].max_y {
+        scan.tiles[index].dirty = true
+    }
+    scan.order.push(index)
+}
+
+// Near tiles first, with no per-frame sorting or allocation. Unload checks
+// run even on frames where a long user-configured interval defers rescanning.
+priv fn plan_tiles(mut scan: Scanner, p: Point, radius: i32, dim: i32, lo: i32, hi: i32) needs { marrow.WorldRead } {
+    scan.order.clear()
+    let cx = prim.floor_div_i32(p.x, 8i32)
+    let cz = prim.floor_div_i32(p.z, 8i32)
+    let x0 = prim.floor_div_i32(p.x - radius, 8i32)
+    let x1 = prim.floor_div_i32(p.x + radius, 8i32)
+    let z0 = prim.floor_div_i32(p.z - radius, 8i32)
+    let z1 = prim.floor_div_i32(p.z + radius, 8i32)
+    // A 65×65 window intersects at most five chunks per axis. Use one
+    // loaded check per intersected chunk even when all four tiles are in view.
+    let loaded = [false; 25]
+    let min_x = chunk(p.x - radius)
+    let min_z = chunk(p.z - radius)
+    let cz0 = min_z
+    while cz0 <= chunk(p.z + radius) {
+        let cx0 = min_x
+        while cx0 <= chunk(p.x + radius) {
+            loaded[((cz0 - min_z) * 5i32 + cx0 - min_x).to_u64()] = marrow.WorldRead.is_loaded(dim, cx0, cz0)
+            cx0 += 1i32
+        }
+        cz0 += 1i32
+    }
+    let end = imax(imax(cx - x0, x1 - cx), imax(cz - z0, z1 - cz))
+    let r = 0i32
+    while r <= end {
+        let z = imax(z0, cz - r)
+        while z <= imin(z1, cz + r) {
+            let x = imax(x0, cx - r)
+            while x <= imin(x1, cx + r) {
+                if z == cz - r || z == cz + r || x == cx - r || x == cx + r {
+                    let col = prim.floor_div_i32(x, 2i32) - min_x
+                    let row = prim.floor_div_i32(z, 2i32) - min_z
+                    visit(mut scan, x, z, loaded[(row * 5i32 + col).to_u64()], lo, hi)
+                }
+                x += 1i32
+            }
+            z += 1i32
+        }
+        r += 1i32
+    }
+}
+
+// Read each slice in one host call. Only potential standing positions need a
+// light query. Never interpret BLOCK_UNLOADED or a failed bulk read as air.
+priv fn rebuild(mut tile: Tile, mut facts: Vec<FactSlot>, mut blocks: Vec<u32>, excluded: [u32],
+                dim: i32, lo: i32, hi: i32, cfg: Settings) needs { marrow.WorldRead } {
+    forget(mut tile)
+    let x = tile.tx * 8i32
+    let z = tile.tz * 8i32
+    let h = (hi - lo + 3i32).to_u32()
+    if h > 71u32 { return }
+    let count = marrow.WorldRead.get_blocks(dim, x, lo - 1i32, z, 8u32, h, 8u32, mut blocks.view_of_mut())
+    if count != 64u32 * h { return }
+    let i = 0u64
+    let end = (hi - lo + 1i32).to_u64() * 64u64
+    while i < end && tile.marks.len() < MARKS_PER_TILE {
+        let state = blocks[i]
+        if state != 0u32 && state != marrow.BLOCK_UNLOADED {
+            let below = surface(mut facts, state, cfg.simple)
+            if below.supports && blocks[i + 64u64] != marrow.BLOCK_UNLOADED
+                && (cfg.ignore_head || blocks[i + 128u64] != marrow.BLOCK_UNLOADED) {
+                let feet = surface(mut facts, blocks[i + 64u64], cfg.simple)
+                if feet.open {
+                    let pos = Point {
+                        x: x + (i % 8u64).to_i32()
+                        y: lo + (i / 64u64).to_i32()
+                        z: z + (i / 8u64 % 8u64).to_i32()
+                    }
+                    let (block, sky) = marrow.WorldRead.light_at(dim, pos.x, pos.y, pos.z)
+                    let risk = classify(block, sky, cfg.safe_level)
+                    let head = surface(mut facts, blocks[i + 128u64], cfg.simple)
+                    if (cfg.numbers || risk != .Safe) && can_mark(below, feet, head, cfg.ignore_head, block)
+                        && (block > 0u8 || permitted_biome(excluded, dim, pos)) {
+                        tile.marks.push(Mark { pos: pos, level: block, risk: risk, snow: feet.snow })
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    tile.min_y = lo
+    tile.max_y = hi
+    tile.dirty = false
+    tile.ready = true
+}
+
+priv fn update_tiles(mut scan: Scanner, dim: i32, lo: i32, hi: i32, cfg: Settings) -> u32 needs { marrow.WorldRead } {
+    let remaining = TILES_PER_BATCH
+    // Fill holes near the player first. Rotate the start of the refresh
+    // pass so a stream of changes in one chunk cannot starve its neighbors.
+    let pass = 0u32
+    while pass < 2u32 && remaining > 0u32 {
+        let start = if pass == 0u32 { 0u64 } else { scan.refresh }
+        let i = 0u64
+        while i < scan.order.len() && remaining > 0u32 {
+            let index = (start + i) % scan.order.len()
+            let slot = scan.order[index]
+            if scan.tiles[slot].dirty && scan.tiles[slot].ready == (pass == 1u32) {
+                rebuild(mut scan.tiles[slot], mut scan.facts, mut scan.blocks, scan.excluded.view_of(), dim, lo, hi, cfg)
+                remaining -= 1u32
+                if pass == 1u32 { scan.refresh = index + 1u64 }
+            }
+            i += 1u64
+        }
+        pass += 1u32
+    }
+    TILES_PER_BATCH - remaining
+}
+
+priv fn scan_and_draw(mut scan: Scanner, cfg: Settings, p: Point, cam: marrow.CameraPose,
+                      bottom: i32, top: i32, mut lines: Vec<marrow.BeamSegment>,
+                      mut labels: Vec<marrow.WorldTextCmd>) needs { marrow.WorldRead, marrow.Data, marrow.Gpu } {
+    let lo = imax(bottom + 1i32, p.y - cfg.down)
+    let hi = imin(top - 1i32, p.y + cfg.up)
+    if lo > hi { return }
+    changed(mut scan, cam.dim)
+    prepare(mut scan, cfg)
+    plan_tiles(mut scan, p, cfg.range, cam.dim, lo, hi)
+    if scan.skip == 0u32 {
+        let _ = update_tiles(mut scan, cam.dim, imax(bottom + 1i32, lo - 2i32), imin(top - 1i32, hi + 2i32), cfg)
+        scan.skip = cfg.interval - 1u32
+    } else {
+        scan.skip -= 1u32
+    }
+    let view = frustum(marrow.Gpu.camera_matrices(), cfg)
+    let count = 0u64
+    for index in scan.order {
+        for m in scan.tiles[index].marks {
+            if m.pos.y < lo || m.pos.y > hi || m.pos.x < p.x - cfg.range || m.pos.x > p.x + cfg.range
+                || m.pos.z < p.z - cfg.range || m.pos.z > p.z + cfg.range || !visible(view, m.pos) {
+                continue
+            }
+            if cfg.numbers { labels.push(number(m, cfg)) }
+            else { cross(mut lines, cam, m, cfg) }
+            count += 1u64
+            if count >= MAX_MARKS { return }
+        }
+    }
+}

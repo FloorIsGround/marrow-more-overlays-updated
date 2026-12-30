@@ -1,0 +1,98 @@
+namespace moreoverlays
+
+// Mounted only in the temporary Blood benchmark workspace. The camera is
+// unprojected so both paths must construct all 1089 labels, including those
+// that would normally be outside the viewport.
+priv fn fixture() -> std.sync.Shared<std.sync.Mutex<marrow.SimState>> {
+    let sim = marrow.sim_new()
+    let info = marrow.world_info_empty()
+    info.min_y = -64i32
+    info.height = 384i32
+    marrow.sim_set_world_info(sim, 0i32, info)
+    for x in -1i32..2i32 {
+        for z in -1i32..2i32 { marrow.sim_set_chunk_loaded(sim, 0i32, x, z, true) }
+    }
+    let stone = marrow.block_facts_empty()
+    stone.flags = marrow.BLOCK_KNOWN | marrow.BLOCK_STURDY_UP
+    stone.box_count = 1u32
+    marrow.sim_set_block_facts(sim, 7u32, stone)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        for x in -16i32..24i32 {
+            for z in -16i32..24i32 {
+                s.dims[0].blocks.insert(marrow.pack_block_pos(x, 63i32, z), 7u32)
+                let block = prim.floor_mod_i32(x + 3i32 * z, 16i32).to_u8()
+                let sky = if z < 0i32 { 0u8 } else { 0xF0u8 }
+                s.dims[0].lights.insert(marrow.pack_block_pos(x, 64i32, z), sky | block)
+            }
+        }
+    })
+    sim
+}
+
+priv fn checksum(labels: [marrow.WorldTextCmd]) -> u64 {
+    assert labels.len() == 1089u64
+    let sum = 0u64
+    for t in labels { sum += t.rgba.to_u64() + t.text_off.to_u64() }
+    sum
+}
+
+pub fn bench_refresh_reference(mut b: std.perf.Bencher) -> u64 {
+    let sim = fixture()
+    defer marrow.sim_close(move sim)
+    let schema = config_schema()
+    let cfg = settings_from_store(schema, content.CfgStore.from_schema(schema))
+    cfg.numbers = true
+    let raw = Vec.filled<u32>(25047u64, marrow.BLOCK_UNLOADED)
+    let labels = Vec.with_capacity<marrow.WorldTextCmd>(1089u64)
+    let sum = 0u64
+    provide { marrow.SimHost(sim) } {
+        while b.step() {
+            labels.clear()
+            let n = marrow.WorldRead.get_blocks(0i32, -16i32, 47i32, -16i32, 33u32, 23u32, 33u32, mut raw.view_of_mut())
+            assert n == 25047u32
+            for y in 0u64..21u64 {
+                for i in 0u64..1089u64 {
+                    let base = y * 1089u64 + i
+                    if raw[base] == 7u32 && raw[base + 1089u64] == 0u32 && raw[base + 2178u64] == 0u32 {
+                        let p = Point {
+                            x: (i % 33u64).to_i32() - 16i32
+                            y: y.to_i32() + 48i32
+                            z: (i / 33u64).to_i32() - 16i32
+                        }
+                        let (block, sky) = marrow.WorldRead.light_at(0i32, p.x, p.y, p.z)
+                        let m = Mark { pos: p, level: block, risk: classify(block, sky, cfg.safe_level), snow: false }
+                        labels.push(number(m, cfg))
+                    }
+                }
+            }
+            sum = sum.wrapping_add(checksum(labels.view_of()))
+        }
+    }
+    sum
+}
+
+pub fn bench_refresh_cached(mut b: std.perf.Bencher) -> u64 {
+    let sim = fixture()
+    defer marrow.sim_close(move sim)
+    let schema = config_schema()
+    let cfg = settings_from_store(schema, content.CfgStore.from_schema(schema))
+    cfg.numbers = true
+    let p = Point { x: 0i32, y: 64i32, z: 0i32 }
+    let camera = marrow.camera_pose_empty()
+    let scan = Scanner {}
+    let lines: Vec<marrow.BeamSegment> = []
+    let labels = Vec.with_capacity<marrow.WorldTextCmd>(1089u64)
+    let sum = 0u64
+    provide { marrow.SimHost(sim) } {
+        for _ in 0u32..7u32 {
+            labels.clear()
+            scan_and_draw(mut scan, cfg, p, camera, -64i32, 320i32, mut lines, mut labels)
+        }
+        while b.step() {
+            labels.clear()
+            scan_and_draw(mut scan, cfg, p, camera, -64i32, 320i32, mut lines, mut labels)
+            sum = sum.wrapping_add(checksum(labels.view_of()))
+        }
+    }
+    sum
+}

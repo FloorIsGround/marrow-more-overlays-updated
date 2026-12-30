@@ -1,0 +1,10 @@
+/build/
+.blood/
+.blood-db/
+.Blood/
+*.marrow
+*.clot
+*.bmod
+*.lock
+*.mcnt
+__pycache__/

@@ -1,0 +1,36 @@
+namespace moreoverlays
+
+// Marrow 0.3.25 can drop a client-only image that has keybind content
+// during a server pack swap. The default build needs no content definitions.
+// tools/controls.py generates the optional Minecraft Controls profile.
+priv const NATIVE_CONTROLS: bool = false
+priv const LIGHT_KEY: str = "moreoverlays:lightoverlay"
+priv const BORDER_KEY: str = "moreoverlays:chunkbounds"
+
+priv fn key_code(name: str, fallback: u32) -> u32 {
+    if name == "OFF" || name == "off" { return 0u32 }
+    let bytes: [u8] = name
+    if bytes.len() == 1u64 {
+        let code = bytes[0].to_u32()
+        if (code >= 48u32 && code <= 57u32) || (code >= 65u32 && code <= 90u32) { return code }
+        if code >= 97u32 && code <= 122u32 { return code - 32u32 }
+    }
+    if bytes.len() >= 2u64 && bytes.len() <= 3u64 && (bytes[0] == 70u8 || bytes[0] == 102u8) {
+        let n = 0u32
+        for i in 1u64..bytes.len() {
+            if bytes[i] < 48u8 || bytes[i] > 57u8 { return fallback }
+            n = n * 10u32 + bytes[i].to_u32() - 48u32
+        }
+        if n > 0u32 && n <= 25u32 { return marrow.KEY_F1 + n - 1u32 }
+    }
+    fallback
+}
+
+priv fn pressed(cfg: Settings) -> (bool, bool) needs { marrow.Input } {
+    if NATIVE_CONTROLS {
+        return (marrow.Input.keybind_just_pressed(marrow.channel_hash(LIGHT_KEY)),
+                marrow.Input.keybind_just_pressed(marrow.channel_hash(BORDER_KEY)))
+    }
+    (cfg.light_key != 0u32 && marrow.Input.key_just_pressed(cfg.light_key),
+     cfg.chunk_key != 0u32 && marrow.Input.key_just_pressed(cfg.chunk_key))
+}

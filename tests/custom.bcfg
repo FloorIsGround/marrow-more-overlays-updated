@@ -1,0 +1,8 @@
+lightoverlay.hrange = 2
+lightoverlay.update_interval_frames = 3
+chunkbounds.middle = false
+chunkbounds.radius = 0
+rendersettings.spawn_night_color = 65535
+rendersettings.spawn_line_width = 8
+rendersettings.chunk_edge_color = 16744448
+rendersettings.chunk_grid_color = 16711935
