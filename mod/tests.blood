@@ -85,6 +85,19 @@ test "surface rules distinguish ground, feet and headroom" {
     assert !surface_rule(false, true, false, "minecraft:nether_portal[axis=x]").open
     assert surface_rule(true, false, false, "minecraft:stone_slab[type=top]").supports
     assert !surface_rule(false, false, false, "minecraft:stone_slab[type=bottom]").supports
+    for id in ["minecraft:stone_pressure_plate[powered=false]", "minecraft:oak_pressure_plate[powered=false]",
+               "minecraft:heavy_weighted_pressure_plate[power=0]", "minecraft:lever[face=floor,facing=north,powered=false]",
+               "minecraft:tripwire_hook[attached=false,facing=north,powered=false]",
+               "minecraft:redstone_torch[lit=false]", "minecraft:cobweb",
+               "minecraft:sweet_berry_bush[age=2]", "minecraft:wither_rose", "minecraft:powder_snow"] {
+        let feet = surface_rule(false, true, false, id)
+        assert !can_mark(solid, feet, air, false, 0u8)
+        assert can_mark(solid, feet, air, false, 1u8)
+    }
+    let scaff = surface_rule(true, false, false, "minecraft:scaffolding[bottom=false,distance=0,waterlogged=false]")
+    assert !can_mark(scaff, air, air, false, 0u8)
+    assert can_mark(scaff, air, air, false, 1u8)
+    assert !surface_rule(false, true, false, "minecraft:bubble_column[drag=true]").open
 }
 
 test "config defaults and bounded overrides" {
@@ -649,6 +662,28 @@ test "short taps between ticks respect a custom key and a disabled action" {
             let .Ready { lease } = marrow.state_try_claim_client<Overlay>() else { assert false; return }
             assert lease.value.light && lease.value.border == .Off
             marrow.state_release(move lease)
+        }
+        // F3 debug chords (e.g. F3+G for vanilla chunk borders) must not toggle a remapped key.
+        if !NATIVE_CONTROLS {
+            marrow.Save.cfg_set("controls.chunk_key", "G")
+            on_config_reload()
+            marrow.sim_set_key(sim, marrow.KEY_F3, true)
+            marrow.sim_tap_key(sim, 71u32)
+            marrow.sim_begin_client_tick(sim)
+            assert !on_client_tick()
+            marrow.sim_end_client_tick(sim)
+            let .Ready { lease: chord } = marrow.state_try_claim_client<Overlay>() else { assert false; return }
+            assert chord.value.border == .Off
+            marrow.state_release(move chord)
+            marrow.sim_set_key(sim, marrow.KEY_F3, false)
+            marrow.sim_advance_frame(sim)
+            marrow.sim_tap_key(sim, 71u32)
+            marrow.sim_begin_client_tick(sim)
+            assert !on_client_tick()
+            marrow.sim_end_client_tick(sim)
+            let .Ready { lease: plain } = marrow.state_try_claim_client<Overlay>() else { assert false; return }
+            assert plain.value.border == .Corners
+            marrow.state_release(move plain)
         }
         on_shutdown()
     }

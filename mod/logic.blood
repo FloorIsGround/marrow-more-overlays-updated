@@ -119,10 +119,17 @@ priv fn surface_rule(solid: bool, clear: bool, transparent: bool, name: str) -> 
         || name == "minecraft:glass" || name == "minecraft:tinted_glass"
         || name.ends_with("_stained_glass") || name.contains("_trapdoor[")
         || name == "minecraft:ice" || name.starts_with("minecraft:frosted_ice[")
+        || name.starts_with("minecraft:scaffolding[")
         || name.starts_with("minecraft:rail[") || name.contains("_rail[")
-        || name.contains("_button[") || name.starts_with("minecraft:redstone_wire[")
+        || name.contains("_button[") || name.contains("_pressure_plate[")
+        || name.starts_with("minecraft:redstone_wire[") || name.starts_with("minecraft:lever[")
+        || name.starts_with("minecraft:tripwire_hook[")
+        || name.starts_with("minecraft:redstone_torch[") || name.starts_with("minecraft:redstone_wall_torch[")
+        || name == "minecraft:cobweb" || name.starts_with("minecraft:sweet_berry_bush[")
+        || name == "minecraft:wither_rose" || name == "minecraft:powder_snow"
     let blocked = name.starts_with("minecraft:fire[") || name == "minecraft:soul_fire"
         || name.starts_with("minecraft:nether_portal[") || name == "minecraft:end_portal"
+        || name.starts_with("minecraft:bubble_column[")
     Surface {
         supports: solid && !no_top
         open: clear && !blocked
