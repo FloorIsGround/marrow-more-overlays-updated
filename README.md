@@ -5,7 +5,7 @@ An unofficial client-side port of [More Overlays Updated 1.24.4](https://www.cur
 <!-- release-gallery -->
 ![F7 marks spaces in the courtyard where daylight can raise the light level.](docs/media/crosses.png)
 
-[Download 0.1.0](https://github.com/FloorIsGround/marrow-more-overlays-updated/releases/tag/v0.1.0) · Client only · [Release checks](release/README.md)
+[Download 0.1.1](https://github.com/FloorIsGround/marrow-more-overlays-updated/releases/tag/v0.1.1) · Client only · [Release checks](release/README.md)
 
 <details>
 <summary>More gameplay screenshots</summary>
